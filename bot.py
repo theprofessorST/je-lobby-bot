@@ -1,0 +1,535 @@
+import os
+import json
+import random
+import asyncio
+import datetime
+import pytz
+import aiohttp
+from aiohttp import web
+from telegram import (
+    Update,
+    ReplyKeyboardMarkup,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Poll,
+)
+from telegram.ext import (
+    ApplicationBuilder,
+    CommandHandler,
+    MessageHandler,
+    CallbackQueryHandler,
+    PollAnswerHandler,
+    ContextTypes,
+    filters,
+)
+
+# ================= CONFIGURATION (Render Environment Variables में सेट करें) =================
+TOKEN = os.getenv("BOT_TOKEN", "YOUR_TELEGRAM_BOT_TOKEN")
+SHEET_URL = os.getenv("SHEET_WEBAPP_URL", "YOUR_GOOGLE_APPS_SCRIPT_URL")
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))          # अपनी Telegram User ID डालें
+GROUP_CHAT_ID = int(os.getenv("GROUP_CHAT_ID", "0"))  # JE LOBBY ग्रुप की Chat ID (जैसे -100xxxx)
+NETLIFY_PREDICTOR_URL = os.getenv("PREDICTOR_URL", "https://your-upsssc-predictor.netlify.app")
+PORT = int(os.getenv("PORT", 8080))
+IST = pytz.timezone("Asia/Kolkata")
+# ==============================================================================================
+
+with open("questions.json", "r", encoding="utf-8") as f:
+    QUESTIONS = json.load(f)
+
+USER_CACHE = {}       # {user_id: {"name": str, "correct": int, "total": int}}
+ACTIVE_POLLS = {}     # {poll_id: {"correct_id": int, "chat_id": int, "is_live": bool}}
+LIVE_TESTS = {}       # {chat_id: {"scores": {user_id: {"name": str, "score": float}}, "active": bool}}
+
+MAIN_KEYBOARD = ReplyKeyboardMarkup(
+    [
+        ["📚 Subject Wise MCQ", "📝 Live / Mock Test"],
+        ["🏆 Leaderboard", "📊 My Progress"],
+        ["🎯 JE-4612 Rank Predictor", "ℹ️ About"],
+    ],
+    resize_keyboard=True,
+)
+
+
+# -------------------- GOOGLE SHEET SYNC HELPERS --------------------
+async def sync_load_leaderboard():
+    if not SHEET_URL.startswith("http"):
+        return
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(f"{SHEET_URL}?action=get_all", timeout=10) as resp:
+                if resp.status == 200:
+                    data = await resp.json(content_type=None)
+                    for uid_str, info in data.items():
+                        USER_CACHE[int(uid_str)] = info
+                    print(f"✅ Google Sheet से {len(USER_CACHE)} यूज़र्स का डेटा लोड हुआ।")
+    except Exception as e:
+        print(f"⚠️ Sheet Load Error: {e}")
+
+
+async def sync_update_user(user_id: int, name: str, add_correct: int, add_total: int):
+    USER_CACHE.setdefault(user_id, {"name": name, "correct": 0, "total": 0})
+    USER_CACHE[user_id]["name"] = name
+    USER_CACHE[user_id]["correct"] += add_correct
+    USER_CACHE[user_id]["total"] += add_total
+
+    if not SHEET_URL.startswith("http"):
+        return
+    try:
+        params = {
+            "action": "update",
+            "user_id": str(user_id),
+            "name": name,
+            "correct": str(add_correct),
+            "total": str(add_total),
+        }
+        async with aiohttp.ClientSession() as session:
+            async with session.get(SHEET_URL, params=params, timeout=8) as _:
+                pass
+    except Exception as e:
+        print(f"⚠️ Sheet Update Error: {e}")
+
+
+def get_subjects_by_category(cat: str):
+    return sorted(list(set(q["subject"] for q in QUESTIONS if q.get("category", "Civil") == cat)))
+
+
+# -------------------- COMMANDS --------------------
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if user.id not in USER_CACHE:
+        asyncio.create_task(sync_update_user(user.id, user.first_name, 0, 0))
+
+    if update.effective_chat.type != "private":
+        await update.message.reply_text(
+            "👋 *The Professor Bot* सक्रिय है!\n"
+            "• ग्रुप में रोज़ रात *9:00 PM* पर Auto Live Test होगा।\n"
+            "• Subject-wise MCQ और Rank Predictor के लिए मुझे प्राइवेट मैसेज (DM) करें।",
+            parse_mode="Markdown",
+        )
+        return
+
+    text = (
+        f"🙏 नमस्ते *{user.first_name}*!\n\n"
+        "*The Professor — UPSSSC JE Civil Preparation Bot* में आपका स्वागत है।\n"
+        f"📚 प्रश्न बैंक: *{len(QUESTIONS):,}+* वेरिफाइड PYQs\n\n"
+        "👇 नीचे दिए गए विकल्प चुनकर अपनी तैयारी शुरू करें:"
+    )
+    await update.message.reply_text(text, reply_markup=MAIN_KEYBOARD, parse_mode="Markdown")
+
+
+async def admin_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        return
+    civil_cnt = sum(1 for q in QUESTIONS if q.get("category", "Civil") == "Civil")
+    nontech_cnt = len(QUESTIONS) - civil_cnt
+    await update.message.reply_text(
+        f"📊 *Admin Dashboard*\n\n"
+        f"👥 कुल रजिस्टर्ड छात्र: *{len(USER_CACHE)}*\n"
+        f"🏗️ Civil प्रश्न: *{civil_cnt:,}*\n"
+        f"💻 Non-Tech प्रश्न: *{nontech_cnt:,}*",
+        parse_mode="Markdown",
+    )
+
+
+async def admin_livetest(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if ADMIN_ID != 0 and update.effective_user.id != ADMIN_ID:
+        await update.message.reply_text("⛔ यह कमांड केवल Admin के लिए है।")
+        return
+    target_chat = GROUP_CHAT_ID if GROUP_CHAT_ID != 0 else update.effective_chat.id
+    if LIVE_TESTS.get(target_chat, {}).get("active"):
+        await update.message.reply_text("⚠️ पहले से एक Live Test चल रहा है!")
+        return
+    asyncio.create_task(run_live_test(target_chat, context, num_q=15))
+
+
+async def admin_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        return
+    msg_text = " ".join(context.args)
+    if not msg_text:
+        await update.message.reply_text("उपयोग: `/broadcast आपका संदेश यहाँ लिखें`", parse_mode="Markdown")
+        return
+
+    sent = 0
+    for uid in list(USER_CACHE.keys()):
+        try:
+            await context.bot.send_message(
+                chat_id=uid,
+                text=f"📢 *JE LOBBY महत्वपूर्ण सूचना*\n\n{msg_text}",
+                parse_mode="Markdown",
+            )
+            sent += 1
+            await asyncio.sleep(0.05)
+        except Exception:
+            pass
+    await update.message.reply_text(f"✅ संदेश *{sent}* छात्रों को भेज दिया गया।", parse_mode="Markdown")
+
+
+# -------------------- MENU HANDLERS --------------------
+async def handle_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message or not update.message.text:
+        return
+
+    # ग्रुप चैट में मेनू बटन स्पैम रोकें
+    if update.effective_chat.type != "private":
+        return
+
+    text = update.message.text.strip()
+    user = update.effective_user
+    chat_id = update.effective_chat.id
+
+    if context.user_data.get("awaiting_rank_input"):
+        context.user_data["awaiting_rank_input"] = False
+        await calculate_upsssc_rank(update, text)
+        return
+
+    if text == "📚 Subject Wise MCQ":
+        buttons = [
+            [InlineKeyboardButton("🏗️ Civil Engineering (Technical)", callback_data="cat_Civil")],
+            [InlineKeyboardButton("💻 Computer & UP GS (Non-Tech)", callback_data="cat_Non-Tech")],
+        ]
+        await update.message.reply_text(
+            "📂 *पहले अपनी स्ट्रीम / सेक्शन चुनें:*",
+            reply_markup=InlineKeyboardMarkup(buttons),
+            parse_mode="Markdown",
+        )
+
+    elif text == "📝 Live / Mock Test":
+        if LIVE_TESTS.get(chat_id, {}).get("active"):
+            await update.message.reply_text("⚠️ आपका एक Mock Test पहले से चल रहा है!")
+            return
+        asyncio.create_task(run_live_test(chat_id, context, num_q=10))
+
+    elif text == "🏆 Leaderboard":
+        if not USER_CACHE:
+            await update.message.reply_text("🏆 अभी लीडरबोर्ड खाली है। पहले क्विज़ हल करें!")
+            return
+        ranked = sorted(USER_CACHE.values(), key=lambda x: x["correct"], reverse=True)[:10]
+        lines = ["🏆 *UPSSSC JE Toppers Leaderboard*\n"]
+        medals = ["🥇", "🥈", "🥉"]
+        for i, u in enumerate(ranked, 1):
+            badge = medals[i - 1] if i <= 3 else f"{i}."
+            acc = (u["correct"] / u["total"] * 100) if u["total"] > 0 else 0
+            lines.append(f"{badge} *{u['name']}* — {u['correct']}/{u['total']} ({acc:.0f}%)")
+        await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+
+    elif text == "📊 My Progress":
+        stats = USER_CACHE.get(user.id, {"correct": 0, "total": 0})
+        acc = (stats["correct"] / stats["total"] * 100) if stats["total"] > 0 else 0
+        motivation = (
+            "🔥 शानदार तैयारी! निरंतरता बनाए रखें।"
+            if acc >= 70
+            else "💪 रोज़ाना प्रैक्टिस करें, स्कोर ज़रूर बढ़ेगा!"
+        )
+        msg = (
+            f"📊 *आपकी प्रोग्रेस रिपोर्ट ({user.first_name})*\n\n"
+            f"📝 कुल हल किए गए प्रश्न: *{stats['total']}*\n"
+            f"✅ सही उत्तर: *{stats['correct']}*\n"
+            f"🎯 एक्यूरेसी: *{acc:.1f}%*\n\n"
+            f"_{motivation}_"
+        )
+        await update.message.reply_text(msg, parse_mode="Markdown")
+
+    elif text == "🎯 JE-4612 Rank Predictor":
+        context.user_data["awaiting_rank_input"] = True
+        msg = (
+            "🎯 *UPSSSC JE Civil (4612 Posts) Rank Predictor*\n\n"
+            "अपने अंक (100 में से) और कैटेगरी लिखकर भेजें:\n"
+            "• उदाहरण: `62.5 OBC`\n"
+            "• उदाहरण: `65.25 UR`\n"
+            "• उदाहरण: `56.5 SC FEMALE`\n"
+            "• उदाहरण: `61.0 EWS`\n\n"
+            "_(यहाँ अपना स्कोर टाइप करें 👇)_"
+        )
+        await update.message.reply_text(msg, parse_mode="Markdown")
+
+    elif text == "ℹ️ About":
+        msg = (
+            "ℹ️ *The Professor — UPSSSC JE Civil Bot*\n\n"
+            "🎯 *मिशन:* आगामी UPSSSC JE Civil भर्ती के लिए निःशुल्क, स्तरीय और नियमित अभ्यास।\n"
+            "📚 *फीचर्स:*\n"
+            "• 12,900+ Subject-wise PYQ Quiz Polls\n"
+            "• Auto-Timer Live Test (+1 / -0.25 Marking)\n"
+            "• UPSSSC JE 4612 Rank & Department Predictor\n\n"
+            "👨‍💻 *Powered by JE LOBBY*"
+        )
+        await update.message.reply_text(msg, parse_mode="Markdown")
+
+
+# -------------------- CALLBACKS (CATEGORY & SUBJECT QUIZ) --------------------
+async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    data = query.data
+
+    if data.startswith("cat_"):
+        cat = data.replace("cat_", "")
+        subjects = get_subjects_by_category(cat)
+        if not subjects:
+            await query.message.reply_text(
+                f"⏳ *{cat}* सेक्शन के प्रश्न जल्द ही जोड़े जाएंगे!", parse_mode="Markdown"
+            )
+            return
+
+        buttons = []
+        row = []
+        for sub in subjects:
+            row.append(InlineKeyboardButton(f"📘 {sub}", callback_data=f"sub_{cat}|{sub}"))
+            if len(row) == 2:
+                buttons.append(row)
+                row = []
+        if row:
+            buttons.append(row)
+
+        await query.message.reply_text(
+            f"📚 *{cat} — विषय चुनें (मिक्स सवाल आएंगे):*",
+            reply_markup=InlineKeyboardMarkup(buttons),
+            parse_mode="Markdown",
+        )
+
+    elif data.startswith("sub_"):
+        payload = data.replace("sub_", "")
+        cat, subject = payload.split("|", 1)
+        pool = [
+            q for q in QUESTIONS
+            if q.get("category", "Civil") == cat and q["subject"] == subject
+        ]
+        if not pool:
+            await query.message.reply_text("इस विषय में अभी प्रश्न उपलब्ध नहीं हैं।")
+            return
+
+        q = random.choice(pool)
+        next_btn = InlineKeyboardMarkup(
+            [[InlineKeyboardButton("➡️ अगला सवाल (Next MCQ)", callback_data=f"sub_{cat}|{subject}")]]
+        )
+        sent_poll = await query.message.reply_poll(
+            question=f"[{subject}] {q['question']}",
+            options=q["options"],
+            type=Poll.QUIZ,
+            correct_option_id=q["correct_id"],
+            explanation=q["explanation"],
+            is_anonymous=False,
+            reply_markup=next_btn,
+        )
+        ACTIVE_POLLS[sent_poll.poll.id] = {
+            "correct_id": q["correct_id"],
+            "chat_id": query.message.chat_id,
+            "is_live": False,
+        }
+
+
+# -------------------- LIVE TEST ENGINE --------------------
+async def run_live_test(chat_id: int, context: ContextTypes.DEFAULT_TYPE, num_q: int = 15):
+    test_qs = random.sample(QUESTIONS, min(num_q, len(QUESTIONS)))
+    LIVE_TESTS[chat_id] = {"scores": {}, "active": True}
+
+    await context.bot.send_message(
+        chat_id=chat_id,
+        text=(
+            "🚨 *UPSSSC JE LIVE TEST शुरू हो रहा है!*\n\n"
+            f"📌 कुल प्रश्न: *{len(test_qs)}* (सभी विषयों से मिक्स)\n"
+            "⏱️ समय प्रति प्रश्न: *25 सेकंड*\n"
+            "📊 मार्किंग: *+1 सही | -0.25 गलत*\n\n"
+            "तैयार हो जाइए... पहला प्रश्न 5 सेकंड में!"
+        ),
+        parse_mode="Markdown",
+    )
+    await asyncio.sleep(5)
+
+    for idx, q in enumerate(test_qs, 1):
+        sent_poll = await context.bot.send_poll(
+            chat_id=chat_id,
+            question=f"Q{idx}/{len(test_qs)} [{q['subject']}]: {q['question']}",
+            options=q["options"],
+            type=Poll.QUIZ,
+            correct_option_id=q["correct_id"],
+            explanation=q["explanation"],
+            open_period=25,
+            is_anonymous=False,
+        )
+        ACTIVE_POLLS[sent_poll.poll.id] = {
+            "correct_id": q["correct_id"],
+            "chat_id": chat_id,
+            "is_live": True,
+        }
+        await asyncio.sleep(27)
+
+    scores = LIVE_TESTS[chat_id]["scores"]
+    LIVE_TESTS[chat_id]["active"] = False
+
+    if not scores:
+        await context.bot.send_message(
+            chat_id=chat_id, text="⏱️ *Live Test समाप्त!* इस राउंड में कोई उत्तर दर्ज नहीं हुआ।", parse_mode="Markdown"
+        )
+        return
+
+    ranked = sorted(scores.values(), key=lambda x: x["score"], reverse=True)
+    medals = ["🥇", "🥈", "🥉"]
+    res_lines = ["🏁 *LIVE TEST FINAL SCORECARD*\n"]
+    for i, u in enumerate(ranked[:15], 1):
+        badge = medals[i - 1] if i <= 3 else f"{i}."
+        res_lines.append(f"{badge} *{u['name']}* — `{u['score']:.2f}` अंक")
+
+    res_lines.append("\n🔥 _शानदार प्रयास! रोज़ प्रैक्टिस जारी रखें।_")
+    await context.bot.send_message(chat_id=chat_id, text="\n".join(res_lines), parse_mode="Markdown")
+
+
+async def handle_poll_answer(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    answer = update.poll_answer
+    poll_id = answer.poll_id
+    user = answer.user
+    if poll_id not in ACTIVE_POLLS or not answer.option_ids:
+        return
+
+    poll_info = ACTIVE_POLLS[poll_id]
+    is_correct = answer.option_ids[0] == poll_info["correct_id"]
+
+    # Google Sheet और लोकल कैश में प्रोग्रेस अपडेट करें
+    asyncio.create_task(sync_update_user(user.id, user.first_name, 1 if is_correct else 0, 1))
+
+    chat_id = poll_info["chat_id"]
+    if poll_info["is_live"] and LIVE_TESTS.get(chat_id, {}).get("active"):
+        LIVE_TESTS[chat_id]["scores"].setdefault(user.id, {"name": user.first_name, "score": 0.0})
+        LIVE_TESTS[chat_id]["scores"][user.id]["score"] += 1.0 if is_correct else -0.25
+
+
+# -------------------- UPSSSC JE 4612 RANK PREDICTOR --------------------
+async def calculate_upsssc_rank(update: Update, raw_text: str):
+    parts = raw_text.strip().upper().split()
+    try:
+        marks = float(parts[0])
+        if marks < 0 or marks > 100:
+            raise ValueError
+    except ValueError:
+        await update.message.reply_text(
+            "❌ कृपया सही अंक लिखें (0 से 100 के बीच)। उदाहरण: `62.5 OBC`", parse_mode="Markdown"
+        )
+        return
+
+    cat = parts[1] if len(parts) > 1 else "UR"
+    horiz = parts[2] if len(parts) > 2 else ""
+
+    # 21,000 अभ्यर्थियों व 6,448 सर्वे डेटा मॉडल पर आधारित अनुमानित ओवरऑल रैंक
+    if marks >= 74:
+        est_rank = max(1, int((86 - marks) * 28))
+    elif marks >= 67:
+        est_rank = int(340 + (74 - marks) * 165)
+    elif marks >= 62:
+        est_rank = int(1495 + (67 - marks) * 320)
+    elif marks >= 57:
+        est_rank = int(3095 + (62 - marks) * 480)
+    else:
+        est_rank = int(5495 + (57 - marks) * 650)
+
+    # कैटेगरी और क्षैतिज आरक्षण के अनुसार विभाग व चयन आकलन
+    if horiz in ["FEMALE", "DFF", "PH", "EX"]:
+        status = "✅ Strong Selection & Good Dept Chance (Horizontal Quota)"
+        dept = "UP PWD / Irrigation / RED (प्राथमिकता अनुसार प्रबल संभावना)"
+    elif cat == "UR":
+        if marks >= 66.5:
+            status = "✅ Safe for Final Selection & UP PWD"
+            dept = "UP PWD (1092) / Irrigation (720)"
+        elif marks >= 63.0:
+            status = "✅ Strong Final Selection Chance"
+            dept = "RED (765) / Irrigation / Jal Nigam (693)"
+        elif marks >= 59.5:
+            status = "🟡 DV Call Expected (Borderline Final)"
+            dept = "Jal Nigam / Minor Dept (अंतिम कटऑफ पर निर्भर)"
+        else:
+            status = "🟠 DV Call Possible — आगामी भर्ती की तैयारी जारी रखें"
+            dept = "आगामी UPSSSC JE भर्ती पर फोकस करें"
+    elif cat in ["OBC", "EWS"]:
+        if marks >= 64.5:
+            status = "✅ Safe for Final Selection & UP PWD"
+            dept = "UP PWD (1092) / RED (765)"
+        elif marks >= 61.0:
+            status = "✅ Strong Final Selection Chance"
+            dept = "RED / Irrigation / Jal Nigam"
+        elif marks >= 57.5:
+            status = "🟡 DV Call Expected (Borderline Final)"
+            dept = "Jal Nigam / Parishad / Nigam Posts"
+        else:
+            status = "🟠 DV Call Possible — आगामी भर्ती की तैयारी जारी रखें"
+            dept = "आगामी UPSSSC JE भर्ती पर फोकस करें"
+    elif cat == "SC":
+        if marks >= 57.5:
+            status = "✅ Safe for Final Selection & Top Dept"
+            dept = "UP PWD / RED / Irrigation"
+        elif marks >= 53.5:
+            status = "✅ Strong Final Selection Chance"
+            dept = "Irrigation / Jal Nigam / RED"
+        else:
+            status = "🟡 DV Call / Borderline"
+            dept = "आगामी भर्ती की तैयारी जारी रखें"
+    else:  # ST
+        if marks >= 49.0:
+            status = "✅ Safe for Final Selection"
+            dept = "UP PWD / Irrigation / Jal Nigam"
+        else:
+            status = "🟡 DV Call Possible"
+            dept = "आगामी भर्ती की तैयारी जारी रखें"
+
+    reply = (
+        f"🎯 *UPSSSC JE Civil (4612 Posts) विश्लेषण*\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"📝 स्कोर: *{marks} / 100*\n"
+        f"🏷️ कैटेगरी: *{cat} {horiz}*\n"
+        f"🏅 अनुमानित ओवरऑल रैंक: *~{est_rank:,}*\n"
+        f"📌 स्थिति: *{status}*\n"
+        f"🏛️ संभावित विभाग: *{dept}*\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"💡 _विस्तृत सीट मैट्रिक्स के लिए नीचे दिए गए वेब टूल को देखें:_"
+    )
+    btn = InlineKeyboardMarkup(
+        [[InlineKeyboardButton("🌐 Open Detailed Rank Predictor Web", url=NETLIFY_PREDICTOR_URL)]]
+    )
+    await update.message.reply_text(reply, reply_markup=btn, parse_mode="Markdown")
+
+
+# -------------------- SCHEDULED DAILY LIVE TEST (9:00 PM IST) --------------------
+async def scheduled_daily_test(context: ContextTypes.DEFAULT_TYPE):
+    if GROUP_CHAT_ID != 0 and not LIVE_TESTS.get(GROUP_CHAT_ID, {}).get("active"):
+        asyncio.create_task(run_live_test(GROUP_CHAT_ID, context, num_q=15))
+
+
+# -------------------- RENDER FREE HEALTH SERVER --------------------
+async def health_check(request):
+    return web.Response(text="The Professor UPSSSC JE Bot is Running 24/7!")
+
+
+async def main():
+    await sync_load_leaderboard()
+
+    app = ApplicationBuilder().token(TOKEN).build()
+
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("stats", admin_stats))
+    app.add_handler(CommandHandler("livetest", admin_livetest))
+    app.add_handler(CommandHandler("broadcast", admin_broadcast))
+    app.add_handler(CallbackQueryHandler(callback_router))
+    app.add_handler(PollAnswerHandler(handle_poll_answer))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_menu))
+
+    # रोज़ रात 9:00 PM IST पर ग्रुप में ऑटोमैटिक लाइव टेस्ट शेड्यूल करें
+    if app.job_queue and GROUP_CHAT_ID != 0:
+        app.job_queue.run_daily(
+            scheduled_daily_test,
+            time=datetime.time(hour=21, minute=0, tzinfo=IST),
+        )
+
+    web_app = web.Application()
+    web_app.router.add_get("/", health_check)
+    runner = web.AppRunner(web_app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", PORT)
+    await site.start()
+
+    await app.initialize()
+    await app.start()
+    await app.updater.start_polling()
+    print(f"🚀 Bot & Health Server live on port {PORT}...")
+    await asyncio.Event().wait()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
